@@ -221,4 +221,5 @@ void app_main(void) {
     
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(light_sensor_update_task, "light_upd", 4096, NULL, 4, NULL);
+    // READ DATA FROM BATTERY AND SEND IT
 }
