@@ -8,6 +8,7 @@
 #include "main.h"
 #include "light_sensor.h"
 #include <math.h>
+#include "zcl\esp_zigbee_zcl_power_config.h"
 
 #if !defined ZB_ED_ROLE
 #error Define ZB_ED_ROLE in idf.py menuconfig to compile light (End Device) source code.
@@ -166,29 +167,67 @@ static void esp_zb_task(void *pvParameters) {
     esp_zb_cfg_t zb_nwk_cfg = ESP_ZB_ZED_CONFIG();
     esp_zb_init(&zb_nwk_cfg);
 
-    esp_zb_light_sensor_cfg_t light_sensor_cfg = ESP_ZB_DEFAULT_LIGHT_SENSOR_CONFIG();
-    esp_zb_ep_list_t *esp_zb_light_sensor_ep = esp_zb_light_sensor_ep_create(HA_ESP_LIGHT_ENDPOINT, &light_sensor_cfg);
-
-    zcl_basic_manufacturer_info_t info = {
-        .manufacturer_name = ESP_MANUFACTURER_NAME,
-        .model_identifier = ESP_MODEL_IDENTIFIER,
+    uint8_t model_id[] = {11, 'L', 'i', 'g', 'h', 't', 'S', 'e', 'n', 's', 'o', 'r'};
+    uint8_t manufacturer_name[] = {3, 'E', 'S', 'V'};
+    uint8_t hw_version = 1;
+    //Cluster list creation
+    esp_zb_cluster_list_t *cluster_list = esp_zb_zcl_cluster_list_create();
+    
+    //Basic cluster configuration
+    esp_zb_basic_cluster_cfg_t basic_cfg = {
+        .zcl_version = 0x03,
+        .power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
     };
+        esp_zb_attribute_list_t *basic_attr_list = esp_zb_basic_cluster_create(&basic_cfg);
 
-    esp_zcl_utility_add_ep_basic_manufacturer_info(esp_zb_light_sensor_ep, HA_ESP_LIGHT_ENDPOINT, &info);
-    esp_zb_device_register(esp_zb_light_sensor_ep);
+    //  Додаю кастомні атрибути до списку бащового кластеру
+    esp_zb_basic_cluster_add_attr(basic_attr_list, ESP_ZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, model_id);
+    esp_zb_basic_cluster_add_attr(basic_attr_list, ESP_ZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, manufacturer_name);
+    esp_zb_basic_cluster_add_attr(basic_attr_list, ESP_ZB_ZCL_ATTR_BASIC_HW_VERSION_ID, &hw_version);
+
+
+    // Кластер identify, цікава штука, час іденитифікації, скільки часу пристрій буде блимати світлодіодом (або іншийспосіб ідентифікації), щоб його можна було знайти в мережі
+
+    esp_zb_identify_cluster_cfg_t identify_cfg = {
+        .identify_time = 10,
+    };
+    esp_zb_attribute_list_t *identify_attr_list = esp_zb_identify_cluster_create(&identify_cfg);
+
+    // Кластер вимірювання освітленості
+
+    esp_zb_illuminance_meas_cluster_cfg_t illuminance_cfg = {
+        .measured_value = 0,
+        .min_value = ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MIN_MEASURED_VALUE_MIN_VALUE,
+        .max_value = ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MAX_MEASURED_VALUE_MAX_VALUE,
+    };
+    esp_zb_attribute_list_t *illuminance_attr_list = esp_zb_illuminance_meas_cluster_create(&illuminance_cfg);
+    esp_zb_cluster_list_add_illuminance_meas_cluster(cluster_list, illuminance_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
+    // Кластер батарейки
+
+    esp_zb_power_config_cluster_cfg_t power_config_cfg = {
+        .main_voltage = 0,
+        .main_freq = 0,
+        .main_alarm_mask = 0,
+        .main_voltage_min = 0,
+        .main_voltage_max = 0,
+        .main_voltage_dwell = 0,
+    };
+    esp_zb_attribute_list_t *power_config_cluster =
+    esp_zb_power_config_cluster_create(&power_config_cfg);
+    static uint8_t battery_voltage = 0xFF;
+    static uint8_t battery_percentage_remaining = 0xFF;
+
+    esp_zb_power_config_cluster_add_attr(power_config_cluster, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage);
+    esp_zb_power_config_cluster_add_attr(power_config_cluster, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percentage_remaining);
+
+    // Додавання кластерів до списку кластерів
+    esp_zb_cluster_list_add_basic_cluster(cluster_list, basic_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    esp_zb_cluster_list_add_identify_cluster(cluster_list, identify_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    esp_zb_cluster_list_add_power_config_cluster(cluster_list, power_config_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
     esp_zb_core_action_handler_register(zb_action_handler);
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
-
-    esp_zb_zcl_attr_location_info_t attr_report_info = {
-        .endpoint_id  = HA_ESP_LIGHT_ENDPOINT,
-        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT,
-        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        .manuf_code   = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC,
-        .attr_id      = ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MEASURED_VALUE_ID,
-    };
-
-    esp_zb_zcl_start_attr_reporting(attr_report_info);
-
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_stack_main_loop();
 }
