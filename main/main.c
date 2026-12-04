@@ -6,6 +6,7 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zcl_utility.h"
 #include "main.h"
+#include "adc.h"
 #include "light_sensor.h"
 #include <math.h>
 #include "zcl\esp_zigbee_zcl_power_config.h"
@@ -83,8 +84,55 @@ static void send_sensor_report(uint16_t status_value) {
     esp_zb_lock_release();
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Помилка відправки радіопакета: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Помилка відправки радіопакета Light`s Sensor: %s", esp_err_to_name(err));
     }
+}
+
+void send_battery_report(uint8_t battery_voltage){
+        if (!s_is_connected) {
+        return;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+
+    // Записуємо локально в ZCL атрибут
+    esp_err_t err = esp_zb_zcl_set_attribute_val(
+        HA_ESP_LIGHT_ENDPOINT, 
+        ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, 
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, 
+        &battery_voltage, 
+        false
+    );
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Помилка запису в локальний атрибут: %s", esp_err_to_name(err));
+        esp_zb_lock_release();
+        return;
+    }
+
+    // Формуємо радіопакет до координатора
+    esp_zb_zcl_report_attr_cmd_t report_cmd = {
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = 0x0000,
+            .dst_endpoint = 1,
+            .src_endpoint = HA_ESP_LIGHT_ENDPOINT,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .attributeID = ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+        .dis_default_resp = 0,
+        .manuf_specific = 0,
+        .manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC
+    };
+    
+    err = esp_zb_zcl_report_attr_cmd_req(&report_cmd);
+    esp_zb_lock_release();
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Помилка відправки радіопакета Battery`s Sensor: %s", esp_err_to_name(err));
+    }
+
 }
 
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask) {
@@ -131,7 +179,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
                      esp_zb_get_pan_id(), esp_zb_get_current_channel(), esp_zb_get_short_address());
             s_is_connected = true;
         } else {
-            ESP_LOGI(TAG, "Network steering was not successful (status: %s), retrying ...", esp_err_to_name(err_status));
+            ESP_LOGW(TAG, "Network steering was not successful (status: %s), retrying ...", esp_err_to_name(err_status));
             s_is_connected = false;
             esp_zb_scheduler_alarm((esp_zb_callback_t)bdb_start_top_level_commissioning_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 5000);
         }
@@ -167,7 +215,12 @@ static void esp_zb_task(void *pvParameters) {
     esp_zb_cfg_t zb_nwk_cfg = ESP_ZB_ZED_CONFIG();
     esp_zb_init(&zb_nwk_cfg);
 
-    uint8_t model_id[] = {11, 'L', 'i', 'g', 'h', 't', 'S', 'e', 'n', 's', 'o', 'r'};
+    uint8_t model_id[] = {
+        30,
+        'G', 'r', 'e', 'e', 'n', 'H', 'o', 'u', 's', 'e', '_',
+        'L', 'i', 'g', 'h', 't', 'S', 'e', 'n', 's', 'o', 'r', '_',
+        'B', 'a', 't', 't', 'e', 'r', 'y'
+    };
     uint8_t manufacturer_name[] = {3, 'E', 'S', 'V'};
     uint8_t hw_version = 1;
     //Cluster list creation
@@ -216,16 +269,36 @@ static void esp_zb_task(void *pvParameters) {
     esp_zb_attribute_list_t *power_config_cluster =
     esp_zb_power_config_cluster_create(&power_config_cfg);
     static uint8_t battery_voltage = 0xFF;
-    static uint8_t battery_percentage_remaining = 0xFF;
 
-    esp_zb_power_config_cluster_add_attr(power_config_cluster, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage);
-    esp_zb_power_config_cluster_add_attr(power_config_cluster, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percentage_remaining);
+    esp_err_t err;
+
+    err = esp_zb_cluster_add_attr(    // BatteryVoltage
+        power_config_cluster,
+        ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+        ESP_ZB_ZCL_ATTR_TYPE_U8,
+        ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
+        &battery_voltage
+    );
+    ESP_ERROR_CHECK(err);
 
     // Додавання кластерів до списку кластерів
     esp_zb_cluster_list_add_basic_cluster(cluster_list, basic_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_identify_cluster(cluster_list, identify_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_power_config_cluster(cluster_list, power_config_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    // Створення ендпоінта і туда всьо запихаю
+        esp_zb_endpoint_config_t endpoint_config = { 
+            .endpoint = HA_ESP_LIGHT_ENDPOINT, // Зсув для каналів
+            .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID, 
+            .app_device_id = ESP_ZB_HA_LIGHT_SENSOR_DEVICE_ID, 
+            .app_device_version = 1
+        };
 
+    esp_zb_ep_list_t *endpoint_list = esp_zb_ep_list_create();
+    esp_zb_ep_list_add_ep(endpoint_list, cluster_list, endpoint_config);
+    // Реєстрація ендпоінта в стеку Zigbee
+    esp_zb_device_register(endpoint_list); 
+    
     esp_zb_core_action_handler_register(zb_action_handler);
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
     ESP_ERROR_CHECK(esp_zb_start(false));
@@ -246,9 +319,22 @@ static void light_sensor_update_task(void *pvParameters) {
     }
 }
 
+static void battery_update_task(void *pvParameters) {
+    for (;;) {
+        uint32_t battery_voltage = 0;
+        adc_get_voltage_mv(&battery_voltage); // Функція для читання напруги батареї
+        ESP_LOGI(TAG, "Battery voltage: %d mV", battery_voltage);
+        uint8_t battery_voltage_zcl = battery_voltage / 100;
+        send_battery_report(battery_voltage_zcl);
+
+        vTaskDelay(pdMS_TO_TICKS(5000)); // Перевірка стану батареї кожну хвилину
+    }
+}
+
 void app_main(void) {
     light_sensor_init();
     light_sensor_power_on();
+    adc_init(); // Ініціалізація ADC для вимірювання напруги батареї
 
     esp_zb_platform_config_t config = {
         .radio_config = ESP_ZB_DEFAULT_RADIO_CONFIG(),
@@ -260,5 +346,6 @@ void app_main(void) {
     
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(light_sensor_update_task, "light_upd", 4096, NULL, 4, NULL);
+    xTaskCreate(battery_update_task, "battery_upd", 4096, NULL, 4, NULL);
     // READ DATA FROM BATTERY AND SEND IT
 }
