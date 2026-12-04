@@ -11,6 +11,7 @@
 #define ESP_MANUFACTURER_NAME "\x03""ESV"                   /* Customized manufacturer name */
 #define ESP_MODEL_IDENTIFIER "\x16""GreenHouse_LightSensor"   /* Customized model identifier */
 
+static void init_system_send_and_sleep(void *pvParameters);
 
 #define ESP_ZB_ZED_CONFIG()                                         \
     {                                                               \

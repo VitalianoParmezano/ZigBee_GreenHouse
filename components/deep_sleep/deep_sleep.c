@@ -12,7 +12,7 @@ void deep_sleep_immidiately(void)
     esp_deep_sleep_start();
 }
 
-void deep_sleep_after(uint32_t time_ms)
+void deep_sleep_for_time(uint32_t time_ms)
 {
     esp_sleep_enable_timer_wakeup(time_ms * 1000);
     esp_deep_sleep_start();
@@ -45,8 +45,6 @@ void deep_sleep_request(deep_sleep_requester_t who_requested)
 
     ESP_LOGI(TAG, "All requests received, entering deep sleep...");
 
-    // За потреби тут же налаштовують джерела пробудження, наприклад таймер:
-    // esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
-
+    esp_sleep_enable_timer_wakeup(DEEP_SLEEP_TIME_MS * 1000);
     esp_deep_sleep_start();
 }

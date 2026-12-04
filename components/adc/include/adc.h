@@ -22,4 +22,4 @@ esp_err_t adc_init(void);
 
 esp_err_t adc_get_raw(int *raw_value);
 
-esp_err_t adc_get_voltage_mv(uint32_t *voltage_mv);
+esp_err_t adc_get_voltage_mv(uint16_t *voltage_mv);

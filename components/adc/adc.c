@@ -77,7 +77,7 @@ esp_err_t adc_get_raw(int *raw_value)
 
 
 // Read calibrated voltage in mV
-esp_err_t adc_get_voltage_mv(uint32_t *voltage_mv)
+esp_err_t adc_get_voltage_mv(uint16_t *voltage_mv)
 {
     if (s_adc_handle == NULL ||
         s_adc_cali_handle == NULL ||
@@ -109,7 +109,7 @@ esp_err_t adc_get_voltage_mv(uint32_t *voltage_mv)
     }
 
     // Restore voltage before the voltage divider
-    *voltage_mv = (uint32_t)(
+    *voltage_mv = (uint16_t)(
         calibrated_voltage * ADC_BATTERY_DIVIDER_GAIN
     );
 

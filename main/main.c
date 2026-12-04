@@ -7,6 +7,7 @@
 #include "zcl_utility.h"
 #include "main.h"
 #include "adc.h"
+#include "deep_sleep.h"
 #include "light_sensor.h"
 #include <math.h>
 #include "zcl\esp_zigbee_zcl_power_config.h"
@@ -160,6 +161,8 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
             } else {
                 ESP_LOGI(TAG, "Device successfully rejoined network");
                 s_is_connected = true;
+                xTaskCreate(init_system_send_and_sleep, "init_system_send_and_sleep", 2048, NULL, 5, NULL);
+
             }
         } else {
             /* Відновлення зв'язку зі старим координатором не вдалося — починаємо пошук нової мережі */
@@ -207,7 +210,37 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
     return ESP_OK;
 }
 
+// Сістєма ніпєль, ловить колбек чи прийшли дані куди там йому треба, якщо так тоді спать
 static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message) {
+
+    switch (callback_id) {
+        case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID:
+            esp_zb_zcl_cmd_default_resp_message_t *default_resp_msg = (esp_zb_zcl_cmd_default_resp_message_t *)message;
+
+            if (default_resp_msg == NULL) {
+                ESP_LOGE(TAG, "Received NULL pointer for default response message");
+                return ESP_ERR_INVALID_ARG;
+            }
+            uint16_t cluster_id = default_resp_msg->info.cluster; // Оновлюємо статус у структурі info
+            
+            switch (cluster_id) {
+                case ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT:
+                    ESP_LOGI(TAG, "Default Response for Illuminance Measurement Cluster");
+                    deep_sleep_request(DEEP_SLEEP_REQUEST_BY_LIGHT_SENSOR); // Засинаємо на 5 хвилин
+                    break;
+                case ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG:
+                    ESP_LOGI(TAG, "Default Response for Power Configuration Cluster");
+                    deep_sleep_request(DEEP_SLEEP_REQUEST_BY_BATTERY); // Засинаємо на 5 хвилин
+                    break;
+                default:
+                    ESP_LOGI(TAG, "Default Response for Unknown Cluster (0x%04x)", cluster_id);
+                    break;
+            }
+            break;
+        default:
+            break;
+    }
+
     return ESP_OK;
 }
 
@@ -223,6 +256,7 @@ static void esp_zb_task(void *pvParameters) {
     };
     uint8_t manufacturer_name[] = {3, 'E', 'S', 'V'};
     uint8_t hw_version = 1;
+
     //Cluster list creation
     esp_zb_cluster_list_t *cluster_list = esp_zb_zcl_cluster_list_create();
     
@@ -268,7 +302,7 @@ static void esp_zb_task(void *pvParameters) {
     };
     esp_zb_attribute_list_t *power_config_cluster =
     esp_zb_power_config_cluster_create(&power_config_cfg);
-    static uint8_t battery_voltage = 0xFF;
+    static uint16_t battery_voltage = 0xFFFF;
 
     esp_err_t err;
 
@@ -321,7 +355,7 @@ static void light_sensor_update_task(void *pvParameters) {
 
 static void battery_update_task(void *pvParameters) {
     for (;;) {
-        uint32_t battery_voltage = 0;
+        uint16_t battery_voltage = 0;
         adc_get_voltage_mv(&battery_voltage); // Функція для читання напруги батареї
         ESP_LOGI(TAG, "Battery voltage: %d mV", battery_voltage);
         uint8_t battery_voltage_zcl = battery_voltage / 100;
@@ -329,6 +363,27 @@ static void battery_update_task(void *pvParameters) {
 
         vTaskDelay(pdMS_TO_TICKS(5000)); // Перевірка стану батареї кожну хвилину
     }
+}
+
+// Функція отримує дані датчиків, викликає sleep request на кожному етапі. Коли все готово то засинає на x хвилин
+static void init_system_send_and_sleep(void *pvParameters) {
+        uint16_t battery_voltage = 0;
+        adc_get_voltage_mv(&battery_voltage); // Функція для читання напруги батареї
+        ESP_LOGI(TAG, "Battery voltage: %d mV", battery_voltage);
+        uint8_t battery_voltage_zcl = battery_voltage / 100;
+
+        send_battery_report(battery_voltage_zcl);
+
+        uint16_t lux = light_sensor_get_value();
+        lux = lux * KOEFISIENT;
+        uint16_t zigbee_value = lux_to_zigbee_value(lux);
+        ESP_LOGI(TAG, "Lux value: %d, Zigbee MeasuredValue: %d", lux, zigbee_value);
+        send_sensor_report(zigbee_value);
+
+        vTaskDelay(pdMS_TO_TICKS(DEEP_SLEEP_WATCHDOG_TIME_MS)); // Додаємо невелику затримку перед відправкою даних, щоб завершити всі операції
+        deep_sleep_for_time(DEEP_SLEEP_TIME_MS); // Засинаємо на 5 хвилин
+
+        vTaskDelete(NULL);
 }
 
 void app_main(void) {
@@ -345,7 +400,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_zb_platform_config(&config));
     
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
-    xTaskCreate(light_sensor_update_task, "light_upd", 4096, NULL, 4, NULL);
-    xTaskCreate(battery_update_task, "battery_upd", 4096, NULL, 4, NULL);
+    //xTaskCreate(light_sensor_update_task, "light_upd", 4096, NULL, 4, NULL);
+    //xTaskCreate(battery_update_task, "battery_upd", 4096, NULL, 4, NULL);
     // READ DATA FROM BATTERY AND SEND IT
 }
