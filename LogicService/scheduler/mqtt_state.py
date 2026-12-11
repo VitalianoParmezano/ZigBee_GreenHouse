@@ -23,6 +23,12 @@ MQTT-шар LogicService з ДВОМА окремими зонами відпо�
                                                  {"lux": 1554}. Використо-
                                                  вується авторежимом
                                                  (schedule_logic.resolve_auto_brightness).
+                                                 ВИХІД сервісу: якщо датчик
+                                                 мовчить довше sensor.
+                                                 stale_after_min хвилин,
+                                                 публікується {"lux": 0,
+                                                 "stale": true} (див.
+                                                 check_sensor_timeout).
     LogicService/bridge/power                <- retained, публікується при кожному
                                                  підключенні: параметри PBD з
                                                  config.yaml, щоб картка сама
@@ -40,6 +46,15 @@ MQTT-шар LogicService з ДВОМА окремими зонами відпо�
 слати усереднене значення (якщо уся теплиця працює за одним авторежимом) або розширити топіки на LogicService/bridge/sensor/zone1, zone2 і т.д.
 але це вже інша історія, для цього треба буде створювати новий екстеншин і кожному сенсору присвоювати зону.
 
+Watchdog свіжості (stale timeout):
+  Якщо датчик не надсилає значень довше sensor.stale_after_min хвилин
+  (config.yaml), сервіс вважає його "мертвим": sensor_lux = 0 (Auto працює
+  як "сонця немає" - лампи на повному розкладі, PBD тримає ватти) і один раз
+  публікує {"lux": 0, "stale": true} у LogicService/bridge/sensor, щоб UI
+  показав "датчик не відповідає" замість нуля. Коли датчик знову присилає
+  значення - прапорець знімається і в лог іде INFO.
+  Перевірка виконується з головного циклу: service._tick -> check_sensor_timeout.
+
 
 """
 from __future__ import annotations
@@ -47,6 +62,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any, Callable, Optional
 
 import paho.mqtt.client as mqtt
@@ -112,6 +128,14 @@ class MqttState:
         # bridge/sensor (консервативний дефолт: без даних датчика авторежим
         # видає повний базовий відсоток з розкладу, а не занижений).
         self.sensor_lux: float = 0.0
+        # Watchdog свіжості (див. check_sensor_timeout): монотонний час
+        # останнього валідного значення + прапорець "датчик протух".
+        # Стартує від створення об'єкта, тому після перезапуску сервісу в
+        # датчика є граційний період stale_after_min, а не 0 одразу.
+        # time.monotonic() замість datetime.now(): таймаут - це інтервал,
+        # і стрибок системного часу (NTP) не повинен його смикати.
+        self._last_sensor_monotonic: float = time.monotonic()
+        self._sensor_stale: bool = False
         self.on_set: Optional[Callable[[int], None]] = None
 
         self._brightness_real: dict[tuple[int, int], int] = {}
@@ -173,6 +197,7 @@ class MqttState:
             "zones": settings.zones,
             "channels_per_zone": settings.channels_per_zone,
             "log_level": settings.log_level,
+            "sensor_stale_after_min": settings.sensor.stale_after_min,
         }
         self._client.publish(f"{self.CONTROL_PREFIX}/bridge/info", json.dumps(info), retain=True)
 
@@ -257,15 +282,67 @@ class MqttState:
             return
 
         try:
-            self.sensor_lux = float(lux)
+            lux_value = float(lux)
         except (TypeError, ValueError):
             log.warning("bridge/sensor: некоректне значення lux: %r", lux)
             return
 
+        # Це власне повідомлення watchdog-а (check_sensor_timeout): НЕ свіже
+        # показання датчика. Тому lux фіксуємо в 0, а таймстемп НЕ оновлюємо -
+        # інакше watchdog сам себе "підживлював" би через власну підписку і
+        # таймаут ніколи не діяв би повторно.
+        if isinstance(data, dict) and data.get("stale"):
+            self.sensor_lux = 0.0
+            log.debug("bridge/sensor: прийнято службове {'lux': 0, 'stale': true}")
+            return
+
+        self.sensor_lux = lux_value
+        self._last_sensor_monotonic = time.monotonic()
+
+        # Датчик ожив після паузи - знімаємо прапорець і повідомляємо в лог.
+        if self._sensor_stale:
+            self._sensor_stale = False
+            log.info("Датчик освітленості знову на зв'язку: %.1f lux", self.sensor_lux)
         log.debug("Показник датчика оновлено: %.1f lux", self.sensor_lux)
 
     def get_sensor_lux(self) -> float:
         return self.sensor_lux
+
+    def sensor_is_stale(self) -> bool:
+        """True, якщо датчик не надсилав значень довше sensor.stale_after_min."""
+        return self._sensor_stale
+
+    def check_sensor_timeout(self) -> None:
+        """Watchdog свіжості датчика. Викликається з головного циклу
+        (service._tick) на кожному тіку, тому точність - tick_interval_sec.
+
+        Спрацьовує ОДИН раз на перехід "є дані" -> "тиша довше таймауту":
+          * sensor_lux = 0 -> Auto працює як "сонця немає" (повний розклад,
+            PBD все одно тримає ватти);
+          * публікація {"lux": 0, "stale": true} у LogicService/bridge/sensor,
+            щоб UI показав "датчик не відповідає" замість нуля.
+        Публікація без retain: інакше після перезапуску сервісу брокер
+        віддавав би залиплий 0 як "живе" значення.
+        """
+        timeout = settings.sensor.stale_after_sec
+        if timeout <= 0 or self._sensor_stale:
+            return
+
+        idle = time.monotonic() - self._last_sensor_monotonic
+        if idle < timeout:
+            return
+
+        self._sensor_stale = True
+        self.sensor_lux = 0.0
+        self._client.publish(
+            f"{self.CONTROL_PREFIX}/bridge/sensor",
+            json.dumps({"lux": 0, "stale": True}),
+        )
+        log.warning(
+            "Датчик освітленості мовчить %.0f хв (таймаут %.0f хв) -> lux=0, "
+            "Auto працює як «сонця немає»",
+            idle / 60.0, timeout / 60.0,
+        )
 
     # ------------------------------------------------------------------ #
     def _handle_set(self, group: str, payload_bytes: bytes) -> None:
@@ -435,7 +512,11 @@ class MqttState:
         try:
             # Переконуємося, що це число (щоб не відправити якийсь текст типу "N/A")
             lux_value = float(lux)
-            
+
+            # Дані з реального датчика - одразу фіксуємо свіжість для watchdog-а
+            # (не чекаючи ехо власної публікації через брокер).
+            self._last_sensor_monotonic = time.monotonic()
+
             # Формуємо правильний топік: "LogicService/bridge/sensor"
             topic = f"{self.CONTROL_PREFIX}/bridge/sensor"
             

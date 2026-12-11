@@ -177,6 +177,9 @@ class GreenhouseZoneCard extends HTMLElement {
         // Показ датчика з LogicService/bridge/sensor, lux (null = ще не було).
         this._unsubSensor = null;
         this._sensorValue = null;
+        // true = сервіс повідомив {"stale": true}: датчик довго мовчить
+        // (> sensor.stale_after_min), Auto працює без корекції.
+        this._sensorStale = false;
     }
 
     setConfig(config) {
@@ -1158,9 +1161,14 @@ class GreenhouseZoneCard extends HTMLElement {
                 /* Увімкнено: синя рамка, текст і світла крапка */
                 .gh-pill-auto.on { border-color: var(--primary-color, #03a9f4); color: var(--primary-color, #03a9f4); }
                 .gh-pill-auto.on .gh-auto-dot { background: var(--primary-color, #03a9f4); box-shadow: 0 0 6px var(--primary-color, #03a9f4); }
+                /* Датчик не відповідає (сервіс прислав {"stale": true}): крапка червона */
+                .gh-pill-auto.stale { border-color: #f44336; color: #f44336; }
+                .gh-pill-auto.stale .gh-auto-dot { background: #f44336; box-shadow: 0 0 6px #f44336; }
                 /* ---- Датчик (DEBUG_UMOL_SENSOR): значення та повзунок внизу вікна ---- */
                 .gh-sensor-bar { padding: 12px 20px 16px 20px; border-top: 1px solid rgba(255, 255, 255, 0.08); }
                 .gh-sensor-bar .gh-field-row { margin: 10px 0 0 0; }
+                .gh-sensor-state { color: #f44336; font-weight: 500; }
+                .gh-sensor-state:empty { display: none; }
                 .gh-modal-box .gh-sensor-bar { font-size: ${TEXT_FONT_SIZE}px !important; font-weight: 500 !important; }
                 .gh-modal-box .gh-sensor-bar b { font-size: ${NUMBER_FONT_SIZE}px !important; font-weight: 700 !important; font-variant-numeric: tabular-nums; }
             </style>
@@ -1177,6 +1185,7 @@ class GreenhouseZoneCard extends HTMLElement {
                 ${DEBUG_UMOL_SENSOR ? `
                 <div class="gh-sensor-bar">
                     <div>Датчик: <b id="gh-sensor-lux">–</b> lux · <b id="gh-sensor-umol">–</b> µmol</div>
+                    <div class="gh-sensor-state" id="gh-sensor-state"></div>
                     <div class="gh-field-row">
                         <input type="range" min="0" max="2500" id="gh-sensor-range" value="0">
                         <input type="number" min="0" id="gh-sensor-number" value="0">
@@ -1253,7 +1262,10 @@ class GreenhouseZoneCard extends HTMLElement {
 
         row.innerHTML =
             modePill('manual', 'Ручний') +
-            `<div class="gh-pill gh-pill-auto ${autoOn ? 'on' : ''}" data-sensor="1" role="switch" aria-checked="${autoOn}"><i class="gh-auto-dot"></i>Датчик світла</div>` +
+            `<div class="gh-pill gh-pill-auto ${autoOn ? 'on' : ''} ${autoOn && this._sensorStale ? 'stale' : ''}"`
+                + ` data-sensor="1" role="switch" aria-checked="${autoOn}"`
+                + ` title="${this._sensorStale ? 'Датчик світла не відповідає: Auto працює без корекції' : ''}">`
+                + `<i class="gh-auto-dot"></i>Датчик світла</div>` +
             modePill('timer', 'Таймер');
 
         row.querySelectorAll('.gh-pill[data-mode]').forEach((el) => {
@@ -1734,13 +1746,33 @@ _attachManualListeners(zone) {
         this._updateScheduleSums();
     }
 
-    // LogicService/bridge/sensor: {"lux": 1554}
+    // LogicService/bridge/sensor: {"lux": 1554} від датчика або
+    // {"lux": 0, "stale": true} від watchdog-а сервісу (датчик мовчить
+    // довше sensor.stale_after_min хв).
     _onSensorMessage(message) {
         try {
-            const n = Number(JSON.parse(message.payload).lux);
+            const data = JSON.parse(message.payload);
+            const n = Number(data.lux);
             this._sensorValue = Number.isNaN(n) ? null : n;
+            this._sensorStale = data.stale === true;
         } catch {
             return;
+        }
+        this._updateSensorStaleUi();
+    }
+
+    // Індикатор "датчик не відповідає" на пілюлі "Датчик світла".
+    // Показуємо лише коли auto увімкнено: для manual стан датчика ні на що
+    // не впливає, тож червона крапка була б зайвим шумом.
+    _updateSensorStaleUi() {
+        if (this._modalRoot && this._modalState) {
+            const pill = this._modalRoot.querySelector('.gh-pill-auto');
+            if (pill) {
+                const autoOn = this._isZoneAuto(this._modalState.zone);
+                const staleOn = autoOn && this._sensorStale;
+                pill.classList.toggle('stale', staleOn);
+                pill.title = staleOn ? 'Датчик світла не відповідає: Auto працює без корекції' : '';
+            }
         }
         this._updateSensorDebug();
     }
@@ -1764,7 +1796,7 @@ _attachManualListeners(zone) {
         range.addEventListener('change', () => commit(range.value));
         number.addEventListener('change', () => commit(number.value));
 
-        this._updateSensorDebug();
+        this._updateSensorStaleUi();
     }
 
     async _publishSensorReading(lux) {
@@ -1780,10 +1812,23 @@ _attachManualListeners(zone) {
     }
 
     // Показує останнє значення датчика: lux і µmol (= lux / LUX_PER_UMOL).
+    // Якщо сервіс повідомив stale (датчик мовчить > sensor.stale_after_min),
+    // показуємо "—" і підпис замість нулів: 0 lux означало б "сонця немає",
+    // а це неправда - даних просто немає.
     _updateSensorDebug() {
         if (!this._modalRoot) return;
         const luxEl = this._modalRoot.querySelector('#gh-sensor-lux');
         const umolEl = this._modalRoot.querySelector('#gh-sensor-umol');
+        const stateEl = this._modalRoot.querySelector('#gh-sensor-state');
+
+        if (this._sensorStale) {
+            if (luxEl) luxEl.textContent = '—';
+            if (umolEl) umolEl.textContent = '—';
+            if (stateEl) stateEl.textContent = 'датчик не відповідає — Auto без корекції';
+            return; // повзунок не перетягуємо на 0, щоб значення не "стрибало"
+        }
+
+        if (stateEl) stateEl.textContent = '';
         if (!luxEl || !umolEl) return;
 
         const v = this._sensorValue;

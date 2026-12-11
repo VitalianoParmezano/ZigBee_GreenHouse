@@ -32,7 +32,20 @@ class GreenhouseMaxUmolCard extends HTMLElement {
         this._mqttSubscribed = false;
         this._unsubMqtt = null;
         this._values = Object.fromEntries(CHANNELS.map((ch) => [ch, 0]));
-        this._sensorValue = '--'; // Початкове значення сенсора
+        this._sensorValue = null; // останній lux від LogicService/bridge/sensor (null = ще не було)
+        // true = сервіс прислав {"stale": true}: датчик мовчить довше
+        // sensor.stale_after_min, показуємо "—" замість нуля.
+        this._sensorStale = false;
+    }
+
+    // Текст показу рівня світла: "—", якщо даних немає або датчик не
+    // відповідає (0 lux означало б "сонця немає", а це неправда), інакше
+    // µmol/m²/s = lux / LUX_TO_UMOL_DIVIDER.
+    _sensorDisplay() {
+        if (this._sensorStale || typeof this._sensorValue !== 'number' || Number.isNaN(this._sensorValue)) {
+            return '—';
+        }
+        return (this._sensorValue / LUX_TO_UMOL_DIVIDER).toFixed(NUMBERS_AFTER_COMMA_SENSOR_VALUE);
     }
 
     setConfig(config) {
@@ -106,15 +119,23 @@ class GreenhouseMaxUmolCard extends HTMLElement {
             return;
         }
 
-        const val = parsed.lux ?? 0; 
-        
-        if (val !== undefined) {
-            this._sensorValue = clampUmol(val);
-            const sensorEl = this.querySelector('#ghmu-sensor-val');
-            if (sensorEl) {
-                //sensorEl.textContent = (this._sensorValue * 1).toFixed(NUMBERS_AFTER_COMMA_SENSOR_VALUE);
-                sensorEl.textContent = (this._sensorValue / LUX_TO_UMOL_DIVIDER).toFixed(NUMBERS_AFTER_COMMA_SENSOR_VALUE);
-            }
+        // {"lux": 1554} - звичайне показання; {"lux": 0, "stale": true} -
+        // watchdog LogicService: датчик не відповідає > sensor.stale_after_min.
+        const stale = parsed.stale === true;
+        const val = parsed.lux;
+
+        this._sensorStale = stale;
+        this._sensorValue = val === undefined || val === null ? null : clampUmol(val);
+
+        const sensorEl = this.querySelector('#ghmu-sensor-val');
+        if (sensorEl) {
+            sensorEl.textContent = this._sensorDisplay();
+            sensorEl.classList.toggle('stale', stale);
+        }
+
+        const labelEl = this.querySelector('.ghmu-sensor-label');
+        if (labelEl) {
+            labelEl.textContent = stale ? 'Датчик не відповідає:' : 'Поточний рівень:';
         }
     }
 
@@ -167,6 +188,8 @@ class GreenhouseMaxUmolCard extends HTMLElement {
             font-weight: 600;
             color: var(--primary-color);
         }
+        /* Датчик не відповідає ({"stale": true} від LogicService) */
+        .ghmu-sensor-data .stale { color: #f44336; }
         
         .ghmu-row {
             display: flex;
@@ -199,9 +222,9 @@ class GreenhouseMaxUmolCard extends HTMLElement {
         
         <!-- Блок сенсора -->
         <div class="ghmu-sensor-card">
-            <div class="ghmu-sensor-label">Поточний рівень:</div>
+            <div class="ghmu-sensor-label">${this._sensorStale ? 'Датчик не відповідає:' : 'Поточний рівень:'}</div>
             <div class="ghmu-sensor-data">
-                <span id="ghmu-sensor-val">${(this._sensorValue / LUX_TO_UMOL_DIVIDER).toFixed(NUMBERS_AFTER_COMMA_SENSOR_VALUE)}</span>
+                <span id="ghmu-sensor-val" class="${this._sensorStale ? 'stale' : ''}">${this._sensorDisplay()}</span>
                 <span class="ghmu-unit" style="opacity: 0.8;">μmol/m²/s</span>
             </div>
         </div>

@@ -55,6 +55,31 @@ class PowerSettings:
         )
 
 @dataclass(frozen=True)
+class SensorSettings:
+    """Датчик освітленості: watchdog свіжості + калібрувальний множник.
+
+    stale_after_min - скільки хвилин без нового значення вважати датчик
+    "мертвим". Після цього LogicService примусово ставить lux = 0 і публікує
+    LogicService/bridge/sensor {"lux": 0, "stale": true}. 0 = watchdog вимкнено.
+    """
+
+    stale_after_min: float
+    umol_multiplier: float
+
+    @property
+    def stale_after_sec(self) -> float:
+        return self.stale_after_min * 60.0
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "SensorSettings":
+        s = raw.get("sensor") or {}
+        return cls(
+            stale_after_min=float(s.get("stale_after_min", 0) or 0),
+            umol_multiplier=float(s.get("umol_multiplier", 0) or 0),
+        )
+
+
+@dataclass(frozen=True)
 class Settings:
     mqtt_host: str
     mqtt_port: int
@@ -70,6 +95,7 @@ class Settings:
     log_dir: str
     log_retention_days: int
     power: PowerSettings
+    sensor: SensorSettings
     transition:Optional[int] = 0
 
     @classmethod
@@ -97,6 +123,7 @@ class Settings:
             log_retention_days=int(logging_cfg.get("retention_days", 7)),
 
             power=PowerSettings.from_dict(raw),
+            sensor=SensorSettings.from_dict(raw),
         )
 
 

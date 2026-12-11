@@ -66,12 +66,19 @@ class SchedulerService:
 
         logging.basicConfig(level=level, handlers=[console_handler, file_handler], force=True)
 
+        # 0 = watchdog датчика вимкнено; інакше - людина-читабельний таймаут.
+        sensor_timeout_label = (
+            f"{settings.sensor.stale_after_min:g} хв"
+            if settings.sensor.stale_after_sec > 0 else "вимкнено"
+        )
+
         log.info(
             "Старт LogicService (dry_run=%s, tick=%ss, zones=%s x channels=%s, "
-            "log_level=%s, log_dir=%s, retention=%sд, transition=%s)",
+            "log_level=%s, log_dir=%s, retention=%sд, transition=%s, "
+            "sensor_stale_after=%s)",
             settings.dry_run, settings.tick_interval_sec, settings.zones,
             settings.channels_per_zone, settings.log_level, log_dir, settings.log_retention_days,
-            settings.transition,
+            settings.transition, sensor_timeout_label,
         )
         try:
             self.state.connect()
@@ -101,6 +108,10 @@ class SchedulerService:
 
 
     def _tick(self) -> None:
+        # Watchdog свіжості датчика: якщо довше sensor.stale_after_min немає
+        # значень -> sensor_lux = 0 (Auto = "сонця немає") і одноразова
+        # публікація {"lux": 0, "stale": true} у LogicService/bridge/sensor.
+        self.state.check_sensor_timeout()
         for zone in range(1, settings.zones + 1):
             self.process_zone(zone)
 
