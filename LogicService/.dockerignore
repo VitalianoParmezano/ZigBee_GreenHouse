@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Дані й секрети НЕ мають потрапляти в образ - вони приходять з
+# bind-mounted volume в docker-compose.yml, не з COPY при білді.
+scheduler_state.sqlite3
+config.yaml
+logs/
+.env
+.git/
+./images
