@@ -11,6 +11,7 @@
 #include "light_sensor.h"
 #include <math.h>
 #include "zcl\esp_zigbee_zcl_power_config.h"
+#include "esp_task_wdt.h"
 
 #if !defined ZB_ED_ROLE
 #error Define ZB_ED_ROLE in idf.py menuconfig to compile light (End Device) source code.
@@ -21,6 +22,9 @@
 
 static const char *TAG = "MAIN";
 static bool s_is_connected = false;                   // Прапорець з'єднання з мережею Zigbee
+
+void send_battery_measurement_report(uint16_t battery_voltage);
+uint16_t static voltage_measurement_mv = 0; // Змінна для зберігання статусу завантаження
 
 // Конвертація сирих люксів у формат ZCL MeasuredValue: 10000*log10(Lux)+1
 static uint16_t lux_to_zigbee_value(uint16_t lux) {
@@ -136,6 +140,55 @@ void send_battery_report(uint8_t battery_voltage){
 
 }
 
+
+void send_battery_measurement_report(uint16_t battery_voltage){
+        if (!s_is_connected) {
+        return;
+    }
+    esp_zb_lock_acquire(portMAX_DELAY);
+
+    // Записуємо локально в ZCL атрибут
+    esp_err_t err = esp_zb_zcl_set_attribute_val(
+        HA_ESP_LIGHT_ENDPOINT, 
+        0xff01,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, 
+        0, 
+        &battery_voltage, 
+        false
+    );
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Помилка запису в локальний атрибут: %s", esp_err_to_name(err));
+        esp_zb_lock_release();
+        return;
+    }
+
+    // Формуємо радіопакет до координатора
+    esp_zb_zcl_report_attr_cmd_t report_cmd = {
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = 0x0000,
+            .dst_endpoint = 1,
+            .src_endpoint = HA_ESP_LIGHT_ENDPOINT,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID = 0xff01,
+        .attributeID = 0,
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+        .dis_default_resp = 0,
+        .manuf_specific = 0,
+        .manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC
+    };
+    
+    err = esp_zb_zcl_report_attr_cmd_req(&report_cmd);
+    esp_zb_lock_release();
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Помилка відправки радіопакета Battery`s Sensor: %s", esp_err_to_name(err));
+    }
+
+}
+
+
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask) {
     ESP_RETURN_ON_FALSE(esp_zb_bdb_start_top_level_commissioning(mode_mask) == ESP_OK, , TAG, "Failed to start Zigbee commissioning");
 }
@@ -184,6 +237,8 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
         } else {
             ESP_LOGW(TAG, "Network steering was not successful (status: %s), retrying ...", esp_err_to_name(err_status));
             s_is_connected = false;
+            // Додаємо час вотчдогу, щоб пристрій не заснув посеред пошуку мережі
+            deep_sleep_watchdog_add_time(5000);
             esp_zb_scheduler_alarm((esp_zb_callback_t)bdb_start_top_level_commissioning_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 5000);
         }
         break;
@@ -231,6 +286,10 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
                 case ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG:
                     ESP_LOGI(TAG, "Default Response for Power Configuration Cluster");
                     deep_sleep_request(DEEP_SLEEP_REQUEST_BY_BATTERY); // Засинаємо на 5 хвилин
+                    break;
+                case 0xFF01: // Кастомний кластер для вимірювання мілівольт
+                    ESP_LOGI(TAG, "Default Response for Custom Voltage Measurement Cluster");
+                    deep_sleep_request(DEEP_SLEEP_REQUEST_BY_BATTERY_MEASUREMENT); // Засинаємо на 5 хвилин
                     break;
                 default:
                     ESP_LOGI(TAG, "Default Response for Unknown Cluster (0x%04x)", cluster_id);
@@ -316,10 +375,22 @@ static void esp_zb_task(void *pvParameters) {
     );
     ESP_ERROR_CHECK(err);
 
+    // Кастомний кластер щоб міряти мілівольти
+    // ІД кластера ff01, атрибут 0
+    esp_zb_attribute_list_t *cluster_custom_for_voltage_measurement = esp_zb_zcl_attr_list_create(0xFF01); 
+        esp_zb_custom_cluster_add_custom_attr(
+        cluster_custom_for_voltage_measurement, 
+        0x0000, // attribute ID
+        ESP_ZB_ZCL_ATTR_TYPE_U16, 
+        ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, 
+        &voltage_measurement_mv
+    );
+
     // Додавання кластерів до списку кластерів
     esp_zb_cluster_list_add_basic_cluster(cluster_list, basic_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_identify_cluster(cluster_list, identify_attr_list, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_power_config_cluster(cluster_list, power_config_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    esp_zb_cluster_list_add_custom_cluster(cluster_list, cluster_custom_for_voltage_measurement, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     // Створення ендпоінта і туда всьо запихаю
         esp_zb_endpoint_config_t endpoint_config = { 
             .endpoint = HA_ESP_LIGHT_ENDPOINT, // Зсув для каналів
@@ -367,12 +438,17 @@ static void battery_update_task(void *pvParameters) {
 
 // Функція отримує дані датчиків, викликає sleep request на кожному етапі. Коли все готово то засинає на x хвилин
 static void init_system_send_and_sleep(void *pvParameters) {
+        // Додаємо час вотчдогу: відправка трьох репортів і читання датчиків може
+        // тривати довше за базовий таймаут 10 с, а заснути посеред цього не можна
+        deep_sleep_watchdog_add_time(5000);
+
         uint16_t battery_voltage = 0;
         adc_get_voltage_mv(&battery_voltage); // Функція для читання напруги батареї
         ESP_LOGI(TAG, "Battery voltage: %d mV", battery_voltage);
         uint8_t battery_voltage_zcl = battery_voltage / 100;
 
         send_battery_report(battery_voltage_zcl);
+        send_battery_measurement_report(battery_voltage); // Відправляємо кастомний кластер з мілівольтами
 
         uint16_t lux = light_sensor_get_value();
         lux = lux * KOEFISIENT;
@@ -380,13 +456,14 @@ static void init_system_send_and_sleep(void *pvParameters) {
         ESP_LOGI(TAG, "Lux value: %d, Zigbee MeasuredValue: %d", lux, zigbee_value);
         send_sensor_report(zigbee_value);
 
-        vTaskDelay(pdMS_TO_TICKS(DEEP_SLEEP_WATCHDOG_TIME_MS)); // Додаємо невелику затримку перед відправкою даних, щоб завершити всі операції
-        deep_sleep_for_time(DEEP_SLEEP_TIME_MS); // Засинаємо на 5 хвилин
-
         vTaskDelete(NULL);
 }
 
 void app_main(void) {
+    // Стартую вотчдог таймер на засинання (esp_timer, окрема таска більше не потрібна)
+    ESP_ERROR_CHECK(deep_sleep_watchdog_start(DEEP_SLEEP_WATCHDOG_TIME_MS));
+    
+    printf("Test, code will be get here?\n");
     light_sensor_init();
     light_sensor_power_on();
     adc_init(); // Ініціалізація ADC для вимірювання напруги батареї
@@ -399,7 +476,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_zb_platform_config(&config));
     
-    xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
+    xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 2, NULL);
     //xTaskCreate(light_sensor_update_task, "light_upd", 4096, NULL, 4, NULL);
     //xTaskCreate(battery_update_task, "battery_upd", 4096, NULL, 4, NULL);
     // READ DATA FROM BATTERY AND SEND IT
