@@ -229,10 +229,13 @@ class AutoGrouper {
      * Топік НЕ перетинається з внутрішнім zigbee2mqtt/bridge/* API самого Z2M.
      */
     _publishDeviceStatus(zone, deviceName, status) {
-        this.eventBus.emitMQTTMessage({
-            topic: `${LOGIC_SERVICE_PREFIX}/bridge/request`,
-            message: JSON.stringify({ zone, device: deviceName, status }),
-        });
+        console.warn(`🌿 [Heartbeat] Стан пристрою "${deviceName}" (зона ${zone}): ${status}`);
+
+        this.mqtt.publish(
+            `${deviceName}/availability`,
+            JSON.stringify({ state: status }),
+            { retain: true },
+        );
     }
 
     /**
